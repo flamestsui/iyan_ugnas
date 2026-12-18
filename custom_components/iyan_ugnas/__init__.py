@@ -6,7 +6,7 @@ from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.core_config import Config
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
-from .data_fetcher import DataFetcher
+from .data_fetcher import ASYNC_FETCH_TIMEOUT, DataFetcher
 from .const import (
     DOMAIN,
     CONF_USERNAME,
@@ -71,19 +71,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_unload_entry(hass: HomeAssistant,  entry: ConfigEntry):
     """Unload a config entry."""
-    unload_ok = all(
-        await asyncio.gather(
-            *[
-                hass.config_entries.async_forward_entry_unload(entry, component)
-                for component in PLATFORMS
-            ]
-        )
-    )
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
-    hass.data[DOMAIN][entry.entry_id][UNDO_UPDATE_LISTENER]()
+    data = hass.data[DOMAIN].pop(entry.entry_id, None)
+    if data is not None:
+        # 先摘掉 options 更新监听，避免卸载过程中又触发 reload
+        unlisten = data.get(UNDO_UPDATE_LISTENER)
+        if unlisten is not None:
+            unlisten()
 
-    if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id)
+        coordinator = data.get(COORDINATOR)
+        if coordinator is not None:
+            # 取消已排定的刷新定时器，否则卸载后仍会继续轮询 NAS
+            await coordinator.async_shutdown()
+            # 关闭 requests 连接池，释放 socket / 文件描述符
+            fetcher = getattr(coordinator, "_fetcher", None)
+            if fetcher is not None:
+                await fetcher.async_close()
 
     return unload_ok
 
@@ -128,18 +132,25 @@ class UGREENDataUpdateCoordinator(DataUpdateCoordinator):
     async def _async_update_data(self):
         """Update data via DataFetcher."""
         _LOGGER.debug("token_expire_time=%s", self._token_expire_time)
-        if self._allow_login == True:
-            api_token = await self.get_access_token()
-            _LOGGER.debug("api_token = " + api_token)
+        if self._allow_login is False:
+            raise UpdateFailed("Login credentials rejected, please reconfigure the UGREEN integration")
 
-            try:
-                async with timeout(10):
-                    data = await self._fetcher.get_data(api_token)
-                    if data == 401:
-                        self._token_expire_time = 0
-                        return
-                    if not data:
-                        raise UpdateFailed("failed in getting data")
-                    return data
-            except Exception as error:
-                raise UpdateFailed(error) from error
+        api_token = await self.get_access_token()
+        _LOGGER.debug("api_token = %s", api_token)
+        if not api_token or api_token == 10001:
+            raise UpdateFailed("failed in getting access token")
+
+        try:
+            # 整轮轮询的超时上限（三个阶段的最坏耗时之和），避免卡死的轮询长期占住刷新
+            async with timeout(ASYNC_FETCH_TIMEOUT * 3):
+                data = await self._fetcher.get_data(api_token)
+                if data == 401:
+                    self._token_expire_time = 0
+                    raise UpdateFailed("token expired")
+                if not data:
+                    raise UpdateFailed("failed in getting data")
+                return data
+        except UpdateFailed:
+            raise
+        except Exception as error:
+            raise UpdateFailed(error) from error

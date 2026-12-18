@@ -4,7 +4,6 @@ import time
 import datetime
 import json
 import re
-import requests
 from async_timeout import timeout
 from aiohttp.client_exceptions import ClientConnectorError
 
@@ -26,7 +25,7 @@ from .const import (
     CONF_PORT,
 )
 
-from .data_fetcher import DataFetcher
+from .data_fetcher import ASYNC_FETCH_TIMEOUT
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -70,7 +69,8 @@ class UGREENButton(ButtonEntity):
         self._token = ""
         self._token_expire_time = 0
         self._allow_login = True
-        self._fetcher = DataFetcher(hass, host, port, username, passwd)
+        # 复用 coordinator 的 fetcher，避免每个实体各建一个 HTTP 会话
+        self._fetcher = coordinator._fetcher
         self._host = host
         self._port = port
 
@@ -130,22 +130,11 @@ class UGREENButton(ButtonEntity):
         # await self.coordinator.async_request_refresh()
 
     def requestpost_json(self, url, headerstr, json_body):
-        responsedata = requests.post(url, headers=headerstr, json=json_body, verify=False)  # pylint: disable=missing-timeout
-        if responsedata.status_code != 200:
-            return responsedata.status_code
-        json_text = responsedata.content.decode('utf-8')
-        resdata = json.loads(json_text)
-        return resdata
+        # 复用 DataFetcher 的会话（带超时、重试、响应必关闭）
+        return self._fetcher._sync_request("post", url, headers=headerstr, json_body=json_body)  # pylint: disable=protected-access
 
     def requestput(self, url, headerstr, json_body):
-        if json_body == None:
-            responsedata = requests.put(url, headers=headerstr, verify=False)  # pylint: disable=missing-timeout
-        else:
-            responsedata = requests.put(url, headers=headerstr, json=json_body, verify=False)  # pylint: disable=missing-timeout
-        if responsedata.status_code != 200:
-            return responsedata.status_code
-        json_text = responsedata.content.decode('utf-8')
-        return json_text
+        return self._fetcher._sync_request("put", url, headers=headerstr, json_body=json_body)  # pylint: disable=protected-access
 
     async def _action(self, action):
         if self._allow_login == True:
@@ -169,7 +158,7 @@ class UGREENButton(ButtonEntity):
 
             _LOGGER.debug("Requests remaining: %s", url)
             try:
-                async with timeout(10):
+                async with timeout(ASYNC_FETCH_TIMEOUT):
                     # if action == "lighton" or action == "lightoff":
                     #     resdata = await self._hass.async_add_executor_job(self.requestpost_json, url, header)
                     # else:

@@ -5,7 +5,6 @@ import asyncio
 from typing import Any
 import time
 import json
-import requests
 from async_timeout import timeout
 from aiohttp.client_exceptions import ClientConnectorError
 import datetime
@@ -21,7 +20,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
-from .data_fetcher import DataFetcher
+from .data_fetcher import ASYNC_FETCH_TIMEOUT
 
 from .const import (
     COORDINATOR,
@@ -107,7 +106,8 @@ class UGREENUpdateInfo():
         self._token = ""
         self._token_expire_time = 0
         self._allow_login = True
-        self._fetcher = DataFetcher(hass, host, port, username, passwd)
+        # 复用 coordinator 的 fetcher，避免再建一个 HTTP 会话
+        self._fetcher = coordinator._fetcher
         self._host = host
         self._hass = hass
         self._data = ""
@@ -134,23 +134,11 @@ class UGREENUpdateInfo():
         return True
 
     def requestget_data(self, url, headerstr):
-        responsedata = requests.get(url, headers=headerstr)  # pylint: disable=missing-timeout
-        if responsedata.status_code != 200:
-            return responsedata.status_code
-        json_text = responsedata.content.decode("utf-8")
-        if self.is_json(json_text):
-            resdata = json.loads(json_text)
-        else:
-            resdata = json_text
-        return resdata
+        # 复用 DataFetcher 的会话（带超时、重试、响应必关闭）
+        return self._fetcher._sync_request("get", url, headers=headerstr)  # pylint: disable=protected-access
 
     def requestpost_json(self, url, headerstr, json_body):
-        responsedata = requests.post(url, headers=headerstr, json=json_body, verify=False)  # pylint: disable=missing-timeout
-        if responsedata.status_code != 200:
-            return responsedata.status_code
-        json_text = responsedata.content.decode('utf-8')
-        resdata = json.loads(json_text)
-        return resdata
+        return self._fetcher._sync_request("post", url, headers=headerstr, json_body=json_body)  # pylint: disable=protected-access
 
     async def version(self):
         if self._allow_login == True:
@@ -165,7 +153,7 @@ class UGREENUpdateInfo():
             url = self._host + ":" + self._port + SYS_INFO + "?api_token=" + token
             _LOGGER.debug("Requests remaining: %s", url)
             try:
-                async with timeout(10):
+                async with timeout(ASYNC_FETCH_TIMEOUT):
                     resdata = await self._hass.async_add_executor_job(self.requestget_data, url, header)
             except ClientConnectorError as error:
                 raise UpdateFailed(error)
@@ -183,7 +171,7 @@ class UGREENUpdateInfo():
             # webUI
             url = self._host + ":" + self._port + UPDATE_WEB + "?api_token=" + token
             try:
-                async with timeout(10):
+                async with timeout(ASYNC_FETCH_TIMEOUT):
                     resdata = await self._hass.async_add_executor_job(self.requestget_data, url, header)
             except (ClientConnectorError) as error:
                 raise UpdateFailed(error)
@@ -199,7 +187,7 @@ class UGREENUpdateInfo():
             # ROM
             url = self._host + ":" + self._port + UPDATE_ROM + "?api_token=" + token
             try:
-                async with timeout(10):
+                async with timeout(ASYNC_FETCH_TIMEOUT):
                     resdata = await self._hass.async_add_executor_job(self.requestget_data, url, header)
             except (ClientConnectorError) as error:
                 raise UpdateFailed(error)
@@ -215,7 +203,7 @@ class UGREENUpdateInfo():
             # BIOS
             url = self._host + ":" + self._port + UPDATE_BIOS + "?api_token=" + token
             try:
-                async with timeout(10):
+                async with timeout(ASYNC_FETCH_TIMEOUT):
                     resdata = await self._hass.async_add_executor_job(self.requestget_data, url, header)
             except (ClientConnectorError) as error:
                 raise UpdateFailed(error)

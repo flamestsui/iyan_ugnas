@@ -12,7 +12,6 @@ from urllib3.util.retry import Retry
 import asyncio  # 确保这行存在
 
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from .const import (
@@ -33,6 +32,13 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# 单次 HTTP 请求超时（秒）。局域网设备取 6 秒足够，避免线程被长时间占用
+REQUEST_TIMEOUT = 6
+
+# 含重试在内的异步等待上限（秒）。重试策略：1 次重试 + 0.5s 退避
+# 最坏耗时 ≈ 6 + 0.5 + 6 = 12.5s，必须小于该值，否则超时后线程仍会在后台跑
+ASYNC_FETCH_TIMEOUT = 15
+
 
 class DataFetcher:
     """Fetch iYan-UGNas device data with robust error handling and async support."""
@@ -43,10 +49,7 @@ class DataFetcher:
         self._port = port
         self._username = username
         self._passwd = passwd
-        self._session_client = async_create_clientsession(hass)  # 保留aiohttp客户端（未来可迁移）
         self._data: Dict[str, Any] = {}
-        self._datatracker: Dict[str, Any] = {}
-        self._datarefreshtimes: Dict[str, Any] = {}
 
         # 统一请求头
         self._headers = {
@@ -57,14 +60,22 @@ class DataFetcher:
         }
 
         # 初始化带重试的requests会话（解决临时网络问题）
+        # 注意：该会话由组件生命周期持有，卸载时必须调用 async_close() 释放
         self._requests_session = requests.Session()
         retry_strategy = Retry(
-            total=3,
-            backoff_factor=1,
+            total=1,
+            backoff_factor=0.5,
             status_forcelist=[429, 500, 502, 503, 504]
         )
         self._requests_session.mount("http://", HTTPAdapter(max_retries=retry_strategy))
         self._requests_session.mount("https://", HTTPAdapter(max_retries=retry_strategy))
+
+    async def async_close(self) -> None:
+        """关闭底层连接池，释放 socket / 文件描述符等资源。"""
+        session = getattr(self, "_requests_session", None)
+        if session is not None:
+            await self._hass.async_add_executor_job(session.close)
+            _LOGGER.debug("HTTP session closed for %s", self._host)
 
     @staticmethod
     def is_json(json_str: str) -> bool:
@@ -104,23 +115,30 @@ class DataFetcher:
         verify_ssl: bool = False  # 允许配置SSL验证（默认保持原有行为）
     ) -> Any:
         """Unified synchronous request handler with error handling."""
+        response: Optional[requests.Response] = None
         try:
-            # 设置超时（避免请求无限挂起）
-            timeout_seconds = 10
+            # 设置超时（避免请求无限挂起、线程被永久占用）
             kwargs = {
                 "headers": headers or self._headers,
-                "timeout": timeout_seconds,
+                "timeout": REQUEST_TIMEOUT,
                 "verify": verify_ssl
             }
 
-            if method.lower() == "get":
+            method = method.lower()
+            if method == "get":
                 response = self._requests_session.get(url, **kwargs)
-            elif method.lower() == "post":
+            elif method == "post":
                 if json_body:
                     kwargs["json"] = json_body
                 else:
                     kwargs["data"] = data
-                response = self._requests_session.post(url,** kwargs)
+                response = self._requests_session.post(url, **kwargs)
+            elif method == "put":
+                if json_body:
+                    kwargs["json"] = json_body
+                else:
+                    kwargs["data"] = data
+                response = self._requests_session.put(url, **kwargs)
             else:
                 raise ValueError(f"Unsupported HTTP method: {method}")
 
@@ -132,14 +150,18 @@ class DataFetcher:
             return content
 
         except requests.exceptions.HTTPError as e:
-            _LOGGER.error(f"HTTP error {e.response.status_code} for URL: {url}")
+            _LOGGER.error("HTTP error %s for URL: %s", e.response.status_code if e.response is not None else "?", url)
             raise UpdateFailed(f"HTTP error: {str(e)}") from e
         except requests.exceptions.Timeout:
-            _LOGGER.error(f"Request timed out for URL: {url}")
-            raise UpdateFailed(f"Request timed out after {timeout_seconds}s")
+            _LOGGER.error("Request timed out for URL: %s", url)
+            raise UpdateFailed(f"Request timed out after {REQUEST_TIMEOUT}s")
         except Exception as e:
-            _LOGGER.error(f"Request failed for URL {url}: {str(e)}")
+            _LOGGER.error("Request failed for URL %s: %s", url, str(e))
             raise UpdateFailed(f"Request failed: {str(e)}") from e
+        finally:
+            # 成功或异常都关闭响应：异常时连接不会留在池里，避免 socket 泄漏
+            if response is not None:
+                response.close()
 
     async def _async_fetch(
         self,
@@ -156,7 +178,7 @@ class DataFetcher:
         _LOGGER.debug(f"Fetching data from: {url}")
 
         try:
-            async with timeout(15):  # 总超时（含重试）
+            async with timeout(ASYNC_FETCH_TIMEOUT):  # 总超时（含重试）
                 # 同步请求放入线程池执行
                 response_data = await self._hass.async_add_executor_job(
                     self._sync_request,

@@ -108,7 +108,10 @@ class UGREENSensor(CoordinatorEntity):
     @property
     def state(self):
         """Return the state."""
-        return self.coordinator.data[self.kind]
+        try:
+            return self.coordinator.data[self.kind]
+        except KeyError:
+            return ""
 
     @property
     def icon(self):
@@ -302,7 +305,10 @@ class UGREENSensorStorage(CoordinatorEntity):
     @property
     def state(self):
         """Return the state."""
-        return self.coordinator.data[self.kind]
+        try:
+            return self.coordinator.data[self.kind]
+        except KeyError:
+            return ""
 
     @property
     def icon(self):
