@@ -32,7 +32,8 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             coordinator.data[sensor]  # pylint:disable=pointless-statement
             sensors.append(UGREENSensor(sensor, coordinator))
         except KeyError:
-            _LOGGER.error(f"Const文件“%s”错误，请检查！" % sensor)
+            # 设备上没有对应槽位/存储时这属于正常情况，不应刷 ERROR
+            _LOGGER.debug("跳过实体 %s：本轮数据中没有该键（设备上没有这块盘/存储）", sensor)
 
     async_add_entities(sensors)
 
@@ -42,7 +43,8 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             coordinator.data[sensor]  # pylint:disable=pointless-statement
             sensors.append(UGREENSensorDisk(sensor, coordinator, SENSOR_TYPES_DISK[sensor]["device_Id"]))
         except KeyError:
-            _LOGGER.error(f"Const文件“%s”错误，请检查！" % sensor)
+            # 设备上没有对应槽位/存储时这属于正常情况，不应刷 ERROR
+            _LOGGER.debug("跳过实体 %s：本轮数据中没有该键（设备上没有这块盘/存储）", sensor)
 
     async_add_entities(sensors)
 
@@ -52,7 +54,8 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, asyn
             coordinator.data[sensor]  # pylint:disable=pointless-statement
             sensors.append(UGREENSensorStorage(sensor, coordinator, SENSOR_TYPES_STORAGES[sensor]["device_Id"]))
         except KeyError:
-            _LOGGER.error(f"Const文件“%s”错误，请检查！" % sensor)
+            # 设备上没有对应槽位/存储时这属于正常情况，不应刷 ERROR
+            _LOGGER.debug("跳过实体 %s：本轮数据中没有该键（设备上没有这块盘/存储）", sensor)
 
     async_add_entities(sensors)
 

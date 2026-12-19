@@ -1,89 +1,87 @@
-import logging
-import time
-import datetime
+"""iYan-UGNas 开关实体。
+
+相对原版的改动：
+1. 改成 CoordinatorEntity：状态从 coordinator.data["switch"] 取，
+   外部（NAS 网页/其它客户端）改动能在下一轮慢刷新后同步过来，不再只认本地操作；
+2. 去掉每个实体自己的 token 缓存，统一向 coordinator 取 api_token；
+3. 去掉永远不会执行的 async_update（should_poll=False 时它不会被调用，
+   而它里面的 async_request_refresh 一旦被启用就是"每个开关触发一次全量轮询"）；
+4. 操作带超时、失败回滚乐观状态、异常转成 HomeAssistantError（UI 能正常报错）；
+5. async_timeout → asyncio.timeout。
+"""
+import asyncio
 import json
-from async_timeout import timeout
-from aiohttp.client_exceptions import ClientConnectorError
+import logging
+from typing import Any, Dict, Optional
 
 from homeassistant.components.switch import SwitchEntity
-from homeassistant.core import HomeAssistant
-from homeassistant.core_config import Config
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.helpers.update_coordinator import UpdateFailed
-
-from .data_fetcher import ASYNC_FETCH_TIMEOUT
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.update_coordinator import CoordinatorEntity, UpdateFailed
 
 from .const import (
     COORDINATOR,
-    DOMAIN,
     CONF_HOST,
-    CONF_USERNAME,
-    CONF_PASSWD,
-    CONF_PASSMD5,
     CONF_PORT,
+    DOMAIN,
     SWITCH_TYPES,
 )
 
-
 _LOGGER = logging.getLogger(__name__)
 
+# 开关类控制请求的超时（秒）
+CONTROL_TIMEOUT = 20
 
-async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, async_add_entities):
-    """Add Switchentities from a config_entry."""
+
+async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, async_add_entities) -> None:
+    """Add Switch entities from a config_entry."""
     coordinator = hass.data[DOMAIN][config_entry.entry_id][COORDINATOR]
     host = config_entry.data[CONF_HOST]
-    username = config_entry.data[CONF_USERNAME]
-    passwd = config_entry.data[CONF_PASSMD5]
     port = config_entry.data[CONF_PORT]
-    switchs = []
 
-    if SWITCH_TYPES:
-        _LOGGER.debug("setup switchs")
-        for switch in SWITCH_TYPES:  # pylint: disable=consider-using-dict-items
-            switchs.append(UGREENSwitch(hass, switch, coordinator, host, port, username, passwd))
-            _LOGGER.debug(SWITCH_TYPES[switch]["name"])
-        async_add_entities(switchs, False)
+    if not SWITCH_TYPES:
+        return
+
+    _LOGGER.debug("setup switchs")
+    async_add_entities(
+        [UGREENSwitch(hass, kind, coordinator, host, port) for kind in SWITCH_TYPES],
+        False,
+    )
 
 
-class UGREENSwitch(SwitchEntity):
+class UGREENSwitch(CoordinatorEntity, SwitchEntity):
+    """iYan-UGNas 开关。"""
+
     _attr_has_entity_name = True
+    _attr_should_poll = False
 
-    def __init__(self, hass: HomeAssistant, kind: str, coordinator,  host, port, username, passwd) -> None:
+    def __init__(self, hass: HomeAssistant, kind: str, coordinator, host: str, port: str) -> None:
         """Initialize."""
-        super().__init__()
+        super().__init__(coordinator)
         self.kind = kind
-        self.coordinator = coordinator
-        self._state = None
-        self._attr_device_info = {
-            "identifiers": {(DOMAIN, self.coordinator.host + "_" + SWITCH_TYPES[self.kind]['device_Id'])},
-            # "identifiers": {(DOMAIN, self.coordinator.host)},
-            "name": self.coordinator.data["device_name"],
-            "manufacturer": "UGREEN",
-            "model": self.coordinator.data["model"],
-            "sw_version": self.coordinator.data["firmware_ver"],
-        }
-        self._attr_icon = SWITCH_TYPES[self.kind]['icon']
-        self._attr_device_class = "switch"
-        self._attr_entity_registry_enabled_default = True
-        self._hass = hass
-        self._token = ""
-        self._token_expire_time = 0
-        self._allow_login = True
-        # 复用 coordinator 的 fetcher，避免每个实体各建一个 HTTP 会话
-        self._fetcher = coordinator._fetcher
-        self._host = host
-        self._port = port
-        self._name = SWITCH_TYPES[self.kind]['name']
-        self._turn_on_body = SWITCH_TYPES[self.kind]['turn_on_body']
-        self._turn_on_url = SWITCH_TYPES[self.kind]['turn_on_url']
-        self._turn_off_body = SWITCH_TYPES[self.kind]['turn_off_body']
-        self._turn_off_url = SWITCH_TYPES[self.kind]['turn_off_url']
-        self._change = True
-        self._switchonoff = None
+        cfg = SWITCH_TYPES[kind]
 
-        self._token_ = ""
-        self._session_ = ""
-        self._sysauth_ = ""
+        self._name = cfg["name"]
+        self._turn_on_url = cfg["turn_on_url"]
+        self._turn_off_url = cfg["turn_off_url"]
+        self._hass = hass
+        # 复用 coordinator 的 fetcher，避免每个实体各建一个 HTTP 会话
+        self._fetcher = coordinator._fetcher  # pylint: disable=protected-access
+        self._base_url = f"{host}:{port}"
+        # 本地乐观状态：操作刚发出、还没等到下一轮真实状态时用它显示
+        self._pending: Optional[bool] = None
+
+        self._attr_icon = cfg["icon"]
+        self._attr_device_class = "switch"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, coordinator.host + "_" + cfg["device_Id"])},
+            name=coordinator.data.get("device_name"),
+            manufacturer="UGREEN",
+            model=coordinator.data.get("model"),
+            sw_version=coordinator.data.get("firmware_ver"),
+        )
 
         self._header = {
             "Accept": "application/json, text/plain, */*",
@@ -91,148 +89,119 @@ class UGREENSwitch(SwitchEntity):
             "Accept-Language": "zh-CN,zh;q=0.9",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/95.0.4638.40 Safari/537.36",
         }
-        listswitch = self.coordinator.data.get("switch")
-
-        for switchdata in listswitch:
-            if switchdata["name"] == self._name:
-                self._switchonoff = switchdata["onoff"]
-
-        self._is_on = self._switchonoff == "on"
-        self._state = "on" if self._is_on == True else "off"
 
     @property
-    def name(self):
+    def name(self) -> str:
         """Return the name."""
-        return f"{self._name}"
+        return self._name
 
     @property
-    def unique_id(self):
+    def unique_id(self) -> str:
+        """保持与旧版一致的 unique_id，避免实体重建。"""
         return f"{DOMAIN}_switch_{self.coordinator.host}_{self._name}"
 
     @property
-    def should_poll(self):
-        """Return the polling requirement of the entity."""
-        return False
+    def available(self) -> bool:
+        return self.coordinator.last_update_success
+
+    # ------------------------------
+    # 状态
+    # ------------------------------
+    def _remote_is_on(self) -> Optional[bool]:
+        """从协调器数据里取设备侧真实状态。"""
+        for item in self.coordinator.data.get("switch") or []:
+            if isinstance(item, dict) and item.get("name") == self._name:
+                return item.get("onoff") == "on"
+        return None
 
     @property
-    def is_on(self):
+    def is_on(self) -> bool:
         """Check if switch is on."""
-        return self._is_on
+        if self._pending is not None:
+            return self._pending
+        return bool(self._remote_is_on())
 
-    async def get_access_token(self):
-        if time.time() < self._token_expire_time:
-            return self._token
-        else:
-            if self._allow_login == True:
-                self._token = await self._fetcher._login_offlineLogin()  # pylint: disable=protected-access
-                if self._token == 10001:
-                    self._allow_login = False
-                self._token_expire_time = time.time() + 60*60*2
-                return self._token
-            else:
+    def _handle_coordinator_update(self) -> None:
+        """拿到新的轮询数据后清掉乐观状态，以设备侧为准。"""
+        self._pending = None
+        super()._handle_coordinator_update()
+
+    def _store_optimistic(self, is_on: bool) -> None:
+        """把刚操作的结果写进协调器缓存，下一轮慢刷新再用真实值校正。"""
+        data = self.coordinator.data
+        if not isinstance(data, dict):
+            return
+        items = data.setdefault("switch", [])
+        for item in items:
+            if isinstance(item, dict) and item.get("name") == self._name:
+                item["onoff"] = "on" if is_on else "off"
                 return
+        items.append({"name": self._name, "onoff": "on" if is_on else "off"})
 
-    async def async_turn_on(self, **kwargs):
+    # ------------------------------
+    # 操作
+    # ------------------------------
+    async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn switch on."""
-        self._is_on = True
-        self._change = False
-        json_body = self._turn_on_url
-        await self._switch(json_body)
-        self._switchonoff = "on"
+        await self._set_state(True)
 
-    async def async_turn_off(self, **kwargs):
+    async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn switch off."""
-        self._is_on = False
-        self._change = False
-        json_body = self._turn_off_url
-        await self._switch(json_body)
-        self._switchonoff = "off"
+        await self._set_state(False)
 
-    async def async_added_to_hass(self):
-        """Connect to dispatcher listening for entity data notifications."""
-        self.async_on_remove(self.coordinator.async_add_listener(self.async_write_ha_state))
+    async def _set_state(self, turn_on: bool) -> None:
+        if turn_on == self.is_on:
+            return
 
-    async def async_update(self):
-        """Update entity."""
-        await self.coordinator.async_request_refresh()
+        self._pending = turn_on
+        self.async_write_ha_state()
+        raw_url = self._turn_on_url if turn_on else self._turn_off_url
 
-        listswitch = self.coordinator.data.get("switch")
-
-        for switchdata in listswitch:
-            if switchdata["name"] == self._name:
-                self._switchonoff = switchdata["onoff"]
-
-        self._is_on = self._switchonoff == "on"
-        self._state = "on" if self._is_on == True else "off"
-        self._change = True
-
-    def is_json(self, jsonstr):
         try:
-            json.loads(jsonstr)
-        except ValueError:
-            return False
-        return True
+            await self._call(raw_url)
+        except Exception:
+            # 失败回滚，UI 立刻恢复成设备侧状态
+            self._pending = None
+            self.async_write_ha_state()
+            raise
 
-    def requestget_data(self, url, headerstr):
-        # 复用 DataFetcher 的会话（带超时、重试、响应必关闭）
-        return self._fetcher._sync_request("get", url, headers=headerstr)  # pylint: disable=protected-access
+        self._pending = None
+        self._store_optimistic(turn_on)
+        self.async_write_ha_state()
+        _LOGGER.info("操作 iyan nas 开关: %s -> %s", self._name, "on" if turn_on else "off")
 
-    def requestpost_data(self, url, headerstr, datastr):
-        return self._fetcher._sync_request("post", url, headers=headerstr, data=datastr)  # pylint: disable=protected-access
-
-    def requestpost_json(self, url, headerstr, json_body):
-        resdata = self._fetcher._sync_request("post", url, headers=headerstr, json_body=json_body)  # pylint: disable=protected-access
-        _LOGGER.debug(resdata)
-        return resdata
-
-    async def _check_status(self, switch):
-        url = self._host + ":" + self._port + switch["show_url"].replace("{api_token}", self._token)
-        _LOGGER.debug("Requests remaining: %s", url)
+    async def _call(self, raw_url: str) -> None:
+        """执行一次控制请求。raw_url 形如 /path?x=1|{"json":1}。"""
         try:
-            async with timeout(ASYNC_FETCH_TIMEOUT):
-                resdata = await self._hass.async_add_executor_job(self.requestget_data, url, self._header)
-        except ClientConnectorError as error:
-            raise UpdateFailed(error)
-        _LOGGER.debug(resdata)
+            token = await self.coordinator.async_get_token()
+        except UpdateFailed as err:
+            raise HomeAssistantError(f"{self._name}: 获取 api_token 失败：{err}") from err
 
-        # 会话超时
-        if resdata["code"] == 8013:
-            _LOGGER.error(resdata["msg"])
+        url_part, _, body_part = raw_url.partition("|")
+        method, payload = "get", None
+        if body_part:
+            method = "post"
+            payload = json.loads(body_part)
+        url = f"{self._base_url}{url_part.replace('{api_token}', token)}"
 
-        tmp = switch["show_body"]
-        tmps = tmp.split(".")
-        tmpb = resdata[tmps[0]][tmps[1]]
+        _LOGGER.debug("开关请求 %s: %s %s", self._name, method.upper(), url)
+        try:
+            async with asyncio.timeout(CONTROL_TIMEOUT):
+                result = await self._hass.async_add_executor_job(
+                    self._fetcher._sync_request,  # pylint: disable=protected-access
+                    method,
+                    url,
+                    self._header,
+                    None,
+                    payload,
+                )
+        except TimeoutError as err:
+            raise HomeAssistantError(f"{self._name}: 请求超时（>{CONTROL_TIMEOUT}s）") from err
+        except UpdateFailed as err:
+            raise HomeAssistantError(f"{self._name}: 请求失败：{err}") from err
 
-        if tmpb == switch["turn_on_body"]:
-            return "on"
-        else:
-            return "off"
-
-    async def _switch(self, url):
-        if self._allow_login == True:
-            await self.get_access_token()
-            # resdata = await self._check_status(SWITCH_TYPES[self.name])
-            if url.find("|") > 0:
-                postData = json.loads(url[url.find("|")+1:])
-                url = url[0:url.find("|")]
-                url = self._host + ":" + self._port + url.replace("{api_token}", self._token)
-                _LOGGER.info("Current Function _switch, url = %s" % url)
-                _LOGGER.info("Current Function _switch, data = %s" % postData)
-                try:
-                    async with timeout(ASYNC_FETCH_TIMEOUT):
-                        resdata = await self._hass.async_add_executor_job(self.requestpost_json, url, self._header, postData)
-                except ClientConnectorError as error:
-                    raise UpdateFailed(error)
-            else:
-                url = self._host + ":" + self._port + url.replace("{api_token}", self._token)
-                _LOGGER.info("Current Function _switch, url = %s" % url)
-                try:
-                    async with timeout(ASYNC_FETCH_TIMEOUT):
-                        resdata = await self._hass.async_add_executor_job(self.requestget_data, url, self._header)
-                except ClientConnectorError as error:
-                    raise UpdateFailed(error)
-
-            _LOGGER.info("Current Function _switch, %s" % resdata)
-
-        _LOGGER.info("操作iyan nas Switch: %s")
-        return "OK"
+        if isinstance(result, dict):
+            code = result.get("code")
+            if code not in (None, 200):
+                raise HomeAssistantError(f"{self._name}: 设备返回 {code} {result.get('msg') or ''}".strip())
+        _LOGGER.debug("开关响应 %s: %s", self._name, result)

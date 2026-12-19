@@ -13,41 +13,28 @@
 - [ ] 升级
 
 ## 说明
-v1.0.3 build 20261218
-本次更新是**资源释放专项修复**。此前每次轮询结束后，HTTP 连接并没有被可靠归还，配置项重载（改更新间隔、重启、重新加载集成）还会不断叠加新的连接会话；在设备不响应时，请求线程还会被永久占住。本次统一收口到单个 HTTP 会话，并保证任何路径都关闭连接。
+v1.0.4 build 20261219
+本次更新是**轮询负载与超时治理**：每轮请求 15 → 9，轮询不再重试，按变化频率分层刷新，并补齐初始化失败、卸载、会话过期三条路径上的资源释放。
 ### 主要变更
 
-**1. 响应对象必关闭（`data_fetcher.py`）**
+- **请求去重（`data_fetcher.py`）**：同一轮内相同 `(path, params)` 只发一次——5 个共享开关复用 `/v1/user/getOfflineName`，指示灯/通电自动开机复用 `/setting/v1/sys/info`；并发用 inflight 任务合并，开关 URL 改为 `(path, params)` 归一化，修掉 token 中 `==` 未编码导致缓存键不一致、系统信息重复请求的问题。
+- **超时与重试分层**：轮询用 `Retry(total=0)`，不再刷 `Retry(total=0)` 警告、超时也不翻倍；按钮/开关/固件信息单独用带 1 次重试的会话。单次超时 6s → 10s（实测 `harddisk_temp` 单请求约 4s，是此前超时告警的来源），并发上限 3。
+- **分层刷新**：30s 一轮取 4 个轻量接口，60s 一轮取 9 个（加磁盘/存储/硬盘温度/开关）；未刷新的轮次沿用快照，实体不会闪空；首轮全量，首轮失败直接重试而不是静默少建实体。
+- **默认轮询间隔 10s → 30s**：仅在配置项未设置 options 时生效，每小时请求数约 5400 → 540。
+- **资源释放（`__init__.py`）**：首次刷新失败先 `async_shutdown()` + 关闭连接池再抛 `ConfigEntryNotReady`；卸载时平台未全卸完则保留协调器；轮询/控制两条 Session 统一在卸载时关闭。
+- **会话过期**：`code 8013` 抛 `TokenExpiredError`，协调器清 token、重登后重试一次；各处 token 统一向 `coordinator.async_get_token()` 取。
+- **开关实体（`switch.py`）**：改 `CoordinatorEntity`，状态取自 `coordinator.data["switch"]`，NAS 侧改动可同步回 HA；操作乐观更新、失败回滚并抛 `HomeAssistantError`（超时 20s）；删除不会执行的 `async_update`。
+- **顺带修复**：`sensor.py` 缺键日志 ERROR → DEBUG（无对应槽位/存储属正常）；`nvme1` 前缀恒为空串改为 `nvme1_/nvme2_`；磁盘 `type=0` 误取 "SSD"、`diskplace` 重复写入、非 JSON 响应中断整轮均已修；删除死代码，`async_timeout` → `asyncio.timeout`。
 
-- `_sync_request` 改为 `try/finally`，无论成功、HTTP 4xx/5xx、解码失败还是超时，都会调用 `response.close()`，连接归还连接池，不再出现 socket 随失败次数累积。
-- 顺手修掉原 `except requests.exceptions.Timeout` 分支引用未定义变量 `timeout_seconds` 的隐患（改为使用模块常量）。
-- 新增 `put` 方法支持，供按钮实体复用。
+v1.0.3 build 20261218
+本次更新是**资源释放专项修复**：任何路径下都关闭 HTTP 响应，会话数由 9 收敛到 1，卸载后不再残留轮询。
+### 主要变更
 
-**2. 会话数量收敛：9 → 1**
-
-- 删除 `DataFetcher.__init__` 中创建却从未使用的 `async_create_clientsession()`（该函数每次调用都会新建一个独立 aiohttp 会话，不是共享会话）。原实现每次 setup 会产生 1（coordinator）+ 7（switch）+ 1（update）= 9 个闲置 aiohttp 会话，且永不关闭。
-- `switch.py`、`button.py`、`update.py` 不再各自 `DataFetcher(hass, ...)`，改为复用 `coordinator._fetcher`。
-- 删除未使用属性 `_datatracker`、`_datarefreshtimes`。
-
-**3. 卸载时真正释放（`__init__.py`）**
-
-- `async_unload_entry` 改用 `hass.config_entries.async_unload_platforms()`。
-- 新增 `await coordinator.async_shutdown()`，取消已排定的刷新定时器，避免卸载/重载后仍在后台轮询 NAS。
-- 新增 `await coordinator._fetcher.async_close()`（新方法），关闭 `requests.Session` 连接池，释放 socket 与文件描述符。
-
-**4. 请求超时重新对齐**
-
-- 新增常量 `REQUEST_TIMEOUT = 6`（单次请求）与 `ASYNC_FETCH_TIMEOUT = 15`（含重试的异步等待上限）。
-- 重试策略由 `Retry(total=3, backoff_factor=1)` 调整为 `Retry(total=1, backoff_factor=0.5)`，最坏耗时约 12.5s，稳定落在 15s 异步超时之内，不会再出现“协程已超时、线程仍在跑”的情况。
-- `switch.py`、`button.py`、`update.py` 中原本**完全不设 timeout** 的 `requests.get/post/put`（一旦设备不响应会永久阻塞 HA executor 线程）全部改为走 `_sync_request`，统一带超时、统一复用会话、统一关闭响应。
-- 整轮轮询的外层超时由固定 10s 调整为 `ASYNC_FETCH_TIMEOUT * 3`（45s），与三个请求阶段的最坏耗时匹配。
-
-**5. 顺带修复的缺陷**
-
-- `__init__.py`：`_LOGGER.debug("api_token = " + api_token)` 在 token 为 `None` 时会抛 `TypeError`，改为格式化占位符。
-- `__init__.py`：token 为空或为 `10001`（账号密码被拒）时明确抛 `UpdateFailed`，不再带着无效 token 继续请求。
-- `__init__.py`：轮询返回 401 时原实现 `return` 会让 `coordinator.data` 变为 `None`，导致实体取值报错；改为抛 `UpdateFailed`，保留上一轮数据。
-- `switch.py`：删除 `_check_status` 结尾不可达的 `return`。
+- **响应必关闭**：`_sync_request` 改 `try/finally`，成功、4xx/5xx、解码失败、超时都会 `response.close()`；补上 `put` 支持供按钮复用。
+- **会话收敛 9 → 1**：删除从未使用、且每次调用都新建独立会话的 `async_create_clientsession()`；`switch.py`/`button.py`/`update.py` 改为复用 `coordinator._fetcher`。
+- **卸载真正释放**：改用 `async_unload_platforms()`，新增 `coordinator.async_shutdown()` 与 `_fetcher.async_close()`，停掉定时器并关闭连接池。
+- **超时对齐**：新增 `REQUEST_TIMEOUT = 6` / `ASYNC_FETCH_TIMEOUT = 15`；重试由 `total=3` 降为 `total=1`（最坏 12.5s，落在异步超时内）；原先不设 timeout 的 `requests` 调用全部改走 `_sync_request`；整轮外层超时 10s → 45s。
+- **顺带修复**：token 为 `None` 时 `"api_token = " + api_token` 抛 TypeError 改为占位符；token 为空或 `10001` 时明确 `UpdateFailed`；401 改为抛 `UpdateFailed`，不再让 `coordinator.data` 变成 None；删除 `_check_status` 不可达的 `return`。
 
 v1.0.2 build 20231010
 确认了ROM升级
